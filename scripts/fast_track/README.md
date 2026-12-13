@@ -1,7 +1,8 @@
 # Fast-track approval
 
 This automation grants a policy approval for an author's PR when its Jira ticket carries
-`ai-fast-track`. It does not perform a code review, merge a PR, enable auto-merge, or
+`ai-fast-track`, or, where the caller opts in, when the review-tier workflow assigned it
+an allowed risk tier. It does not perform a code review, merge a PR, enable auto-merge, or
 bypass branch rules. Required CI and the merge queue still apply.
 
 ## Components
@@ -18,7 +19,7 @@ bypass branch rules. Required CI and the merge queue still apply.
 
 Future label or PR-event adapters can call the orchestration after defining their
 requester authorization and trusted-ref handling. A trigger is never evidence of
-eligibility. No label or automatic PR trigger is enabled here.
+eligibility. No label or automatic PR trigger is enabled here; the review-tier route reads labels as evidence but is still started by the manual request.
 
 ## Eligibility
 
@@ -28,12 +29,38 @@ be its author and have repository write access. Manual reruns use
 `github.triggering_actor`, so rerunning somebody else's request cannot impersonate the
 original requester.
 
-The title must use the repository's `[MOD-123] Summary` convention and contain exactly
+For the Jira route, the title must use the repository's `[MOD-123] Summary` convention and contain exactly
 one distinct ticket key. The title is the authoritative ticket link; body links and
-GitHub labels do not establish eligibility. Jira must return that exact ticket key and
+GitHub labels do not establish that link. Jira must return that exact ticket key and
 its current labels must include `ai-fast-track`. The automation verifies the declared
 association, not whether the code actually solves the ticket. Jira permissions
 controlling who can set the label are part of the policy's trust boundary.
+
+### Review tier
+
+A caller can also pass `review-tiers` (for example `T0,T1`). A PR whose title has no
+ticket, or whose ticket lacks the label, is then eligible when its review tier is one of
+those, as the repository's review-tier workflow assigned it:
+
+- the PR carries exactly one `risk:T0`..`risk:T3` label, and it is an allowed tier;
+- the first `<!-- review-tier -->` comment by `github-actions[bot]`, the one the workflow
+  edits on each run, names that same tier on its header line
+  (``**Review tier: `risk:T0`**``) and ends with the PR's current head
+  (``*Tiered at `<first 10 hex digits>`.*``).
+
+The label may have been set by hand: the workflow does not re-add a label the PR already
+has, so its comment, not the label's history, shows what it decided. A label that differs
+from the comment, or a tier for an older head, does not count. Only the comment's header
+and last lines are read, because the text between them includes an AI summary of the PR
+that may quote anything the PR contains.
+
+The default is empty, so a repository without the review-tier workflow keeps Jira as
+the only route. The approval names the tier instead of a ticket.
+
+The tier is only as trustworthy as `github-actions[bot]` is: any workflow in the
+repository that runs with a write-capable job token, including one on a branch a
+collaborator pushes, acts under that identity. Repository write access is therefore
+part of this route's trust boundary, as Jira label permissions are for the ticket route.
 
 Before submission, missing or malformed data, permission failures, and unavailable APIs
 fail closed. Changing the ticket, head, target, author, or ready/open state during

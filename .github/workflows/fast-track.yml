@@ -10,6 +10,14 @@ on:
         description: Ref of redisearch-ci-common matching the caller's workflow pin.
         required: true
         type: string
+      review-tiers:
+        description: >-
+          Comma-separated risk tiers (for example T0,T1) that make a PR eligible without a
+          Jira ticket, when the repository's review-tier workflow set that tier for the PR
+          head. Empty (the default) keeps Jira as the only route.
+        required: false
+        type: string
+        default: ''
     secrets:
       FAST_TRACK_APP_PRIVATE_KEY:
         description: Dedicated approval App private key
@@ -43,7 +51,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts/fast_track
 
-      - name: Validate Jira eligibility
+      - name: Validate eligibility
         id: validation
         env:
           GH_TOKEN: ${{ github.token }}
@@ -51,6 +59,7 @@ jobs:
           REQUESTER: ${{ github.triggering_actor }}
           JIRA_EMAIL: ${{ secrets.JIRA_USER_EMAIL }}
           JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          ALLOWED_TIERS: ${{ inputs.review-tiers }}
         run: python3 scripts/fast_track/approval.py validate --decision "$RUNNER_TEMP/fast-track.json"
 
       - name: Create dedicated approval token
@@ -71,5 +80,6 @@ jobs:
           APP_BOT_LOGIN: ${{ steps.app.outputs.app-slug }}[bot]
           JIRA_EMAIL: ${{ secrets.JIRA_USER_EMAIL }}
           JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          ALLOWED_TIERS: ${{ inputs.review-tiers }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: python3 scripts/fast_track/approval.py approve --decision "$RUNNER_TEMP/fast-track.json"
