@@ -27,6 +27,7 @@ PATH = f"/repos/{REPO}/pulls/42"
 SHA = "a" * 40
 BOT = "fast-track[bot]"
 PR = {
+    "number": 42, "labels": [],
     "state": "open", "draft": False, "title": "[MOD-123] Fix query results",
     "user": {"login": "alice"}, "head": {"sha": SHA},
     "base": {"ref": "master", "repo": {"full_name": REPO}},
@@ -47,6 +48,8 @@ class FakeAPI:
         self.change = lambda pr: pr["head"].update(sha="b" * 40)
         self.error = None
         self.on_review_page = lambda page: None
+        self.events = []
+        self.comments = []
 
     def request(self, path, method="GET", body=None):
         self.calls.append((path, method, body))
@@ -65,6 +68,11 @@ class FakeAPI:
             return {"permission": self.permission}
         if path.startswith("/rest/api/3/issue/"):
             return copy.deepcopy(self.issue)
+        issue = f"/repos/{self.pr['base']['repo']['full_name']}/issues/42/"
+        for name in ("events", "comments"):
+            if path.startswith(f"{issue}{name}?"):
+                page = int(path.rsplit("=", 1)[1])
+                return copy.deepcopy(getattr(self, name)[(page - 1) * 100:page * 100])
         if "/reviews?" in path:
             page = int(path.rsplit("=", 1)[1])
             self.on_review_page(page)
@@ -428,6 +436,129 @@ class TransportTests(unittest.TestCase):
         with patch("urllib.request.OpenerDirector.open", side_effect=error):
             with self.assertRaisesRegex(Rejected, r"^API request failed \(HTTP 401\)$"):
                 API("https://api.test", "secret").request("/issue")
+
+
+
+TIER_BOT = "github-actions[bot]"
+
+
+def tiered(github, tier="T0", sha=SHA, labeler=TIER_BOT):
+    """Make the PR look as the review-tier workflow leaves it."""
+    github.pr["title"] = "Tidy the test helpers"
+    github.pr["labels"] = [{"name": "size:S"}, {"name": f"risk:{tier}"}]
+    github.events = [
+        {"event": "labeled", "label": {"name": f"risk:{tier}"}, "actor": {"login": "alice"}},
+        {"event": "unlabeled", "label": {"name": f"risk:{tier}"}, "actor": {"login": "alice"}},
+        {"event": "labeled", "label": {"name": f"risk:{tier}"}, "actor": {"login": labeler}},
+    ]
+    github.comments = [
+        {"user": {"login": "bob"}, "body": f"<!-- review-tier -->\n*Tiered at `{SHA[:10]}`.*"},
+        {"user": {"login": TIER_BOT}, "body": f"<!-- review-tier -->\nTier\n\n*Tiered at `{sha[:10]}`.*"},
+    ]
+
+
+class ReviewTierTests(unittest.TestCase):
+    def setUp(self):
+        self.github = FakeAPI()
+        self.jira = FakeAPI()
+        tiered(self.github)
+
+    def decision(self, tiers=frozenset({"T0", "T1"})):
+        return validate(self.github, self.jira, REPO, 42, "alice", "master", tiers)
+
+    def test_ticketless_tier_is_approved_without_jira(self):
+        self.jira.error = Rejected("Jira must not be needed")
+        decision = self.decision()
+        self.assertTrue(decision.eligible, decision.reason)
+        self.assertEqual((decision.ticket, decision.tier), ("", "T0"))
+        self.jira.error = None
+        message = approve(self.github, self.jira, decision, BOT, "https://github.com/run/1", "master",
+                          frozenset({"T0", "T1"}))
+        self.assertEqual(message, "Approved validated head")
+        body = next(b for _, m, b in self.github.calls if m == "POST")["body"]
+        self.assertIn("Policy approval: review tier `risk:T0` (not a code review).", body)
+        self.assertIn("Review tier: T0\n", body)
+        self.assertNotIn("atlassian", body)
+
+    def test_repeat_request_for_the_same_tier_and_head_is_a_no_op(self):
+        decision = self.decision()
+        body = f"{MARKER}\nReview tier: T0\n"
+        self.github.reviews = [{"id": 7, "user": {"login": BOT}, "state": "APPROVED",
+                                "commit_id": SHA, "body": body}]
+        message = approve(self.github, self.jira, decision, BOT, "https://github.com/run/1", "master",
+                          frozenset({"T0", "T1"}))
+        self.assertEqual(message, "Already approved for this authority and head")
+
+    def test_only_allowed_tiers_are_eligible(self):
+        for tier, eligible in (("T0", True), ("T1", True), ("T2", False), ("T3", False)):
+            with self.subTest(tier=tier):
+                tiered(self.github, tier)
+                self.assertEqual(self.decision().eligible, eligible)
+
+    def test_tiers_are_off_unless_the_caller_allows_them(self):
+        decision = self.decision(frozenset())
+        self.assertFalse(decision.eligible)
+        self.assertEqual(decision.reason, "Title must start with [MOD-123] and reference exactly one ticket")
+        self.assertFalse(any("/issues/" in path for path, _, _ in self.github.calls))
+
+    def test_tier_label_set_by_a_person_is_rejected(self):
+        tiered(self.github, labeler="alice")
+        decision = self.decision()
+        self.assertFalse(decision.eligible)
+        self.assertIn("must be set by the review-tier workflow", decision.reason)
+
+    def test_tier_label_removed_after_the_workflow_set_it_is_rejected(self):
+        self.github.events.append(
+            {"event": "unlabeled", "label": {"name": "risk:T0"}, "actor": {"login": TIER_BOT}})
+        self.assertFalse(self.decision().eligible)
+
+    def test_tier_for_an_older_head_is_rejected(self):
+        tiered(self.github, sha="c" * 40)
+        decision = self.decision()
+        self.assertFalse(decision.eligible)
+        self.assertIn("not computed for the PR head", decision.reason)
+
+    def test_missing_tier_comment_is_rejected(self):
+        self.github.comments = self.github.comments[:1]
+        self.assertFalse(self.decision().eligible)
+
+    def test_more_than_one_risk_label_is_rejected(self):
+        self.github.pr["labels"].append({"name": "risk:T2"})
+        decision = self.decision()
+        self.assertFalse(decision.eligible)
+        self.assertIn("exactly one risk: label", decision.reason)
+
+    def test_tier_and_jira_failures_are_both_reported(self):
+        tiered(self.github, "T2")
+        self.assertEqual(
+            self.decision().reason,
+            "Title must start with [MOD-123] and reference exactly one ticket; Review tier T2 is not eligible",
+        )
+
+    def test_eligible_jira_ticket_still_wins(self):
+        self.github.pr["title"] = "[MOD-123] Fix query results"
+        decision = self.decision()
+        self.assertTrue(decision.eligible)
+        self.assertEqual((decision.ticket, decision.tier), ("MOD-123", ""))
+
+    def test_events_beyond_the_first_page_are_read(self):
+        filler = {"event": "labeled", "label": {"name": "size:S"}, "actor": {"login": "alice"}}
+        self.github.events = [filler] * 100 + self.github.events
+        self.assertTrue(self.decision().eligible)
+        tiered(self.github, labeler="alice")
+        self.github.events = [self.github.events[-1] | {"actor": {"login": TIER_BOT}}] + [filler] * 99 + [
+            {"event": "labeled", "label": {"name": "risk:T0"}, "actor": {"login": "alice"}}]
+        self.assertFalse(self.decision().eligible)
+
+    def test_invalid_allowed_tiers_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"GH_TOKEN": "t", "JIRA_EMAIL": "e", "JIRA_API_TOKEN": "j", "ALLOWED_TIERS": "T0,T9",
+                   "GITHUB_STEP_SUMMARY": str(Path(tmp) / "summary")}
+            with patch.dict(os.environ, env, clear=True), patch("sys.argv", [
+                    "approval.py", "validate", "--decision", str(Path(tmp) / "d.json")]), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(main(), 1)
+            self.assertIn("ALLOWED_TIERS", out.getvalue())
 
 
 if __name__ == "__main__":

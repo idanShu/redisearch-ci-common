@@ -23,6 +23,11 @@ import uuid
 LABEL = "ai-fast-track"
 JIRA_URL = "https://redislabs.atlassian.net"
 MARKER = "<!-- redisearch-ai-fast-track-v1 -->"
+# The review-tier workflow labels the PR and edits one marked comment, both with the
+# job token; a label any other actor added, or a tier for an older head, does not count.
+TIER_BOT = "github-actions[bot]"
+TIER_MARKER = "<!-- review-tier -->"
+TIER_LABEL = re.compile(r"risk:(T[0-3])")
 
 
 class Rejected(Exception):
@@ -72,6 +77,7 @@ class Decision:
     pr_number: int
     requester: str
     ticket: str = ""
+    tier: str = ""
     head_sha: str = ""
     base_ref: str = ""
     title: str = ""
@@ -86,6 +92,41 @@ def ticket_from_title(title):
     return match[1]
 
 
+def paginated(github, path):
+    """Iterate every entry of a list endpoint, including entries outside the first page."""
+    page = 1
+    while True:
+        entries = github.request(f"{path}?per_page=100&page={page}")
+        yield from entries
+        if len(entries) < 100:
+            return
+        page += 1
+
+
+def review_tier(github, repository, pr, allowed_tiers):
+    """The PR's tier label, if the review-tier workflow set it for the current head."""
+    tiers = [m[1] for label in pr["labels"] if (m := TIER_LABEL.fullmatch(label["name"]))]
+    if len(tiers) != 1:
+        raise Rejected("PR must carry exactly one risk: label")
+    tier = tiers[0]
+    if tier not in allowed_tiers:
+        raise Rejected(f"Review tier {tier} is not eligible")
+    issue = f"/repos/{repository}/issues/{pr['number']}"
+    last = None
+    for event in paginated(github, f"{issue}/events"):
+        if (event["event"] in {"labeled", "unlabeled"}
+                and event["label"]["name"] == f"risk:{tier}"):
+            last = event
+    if last is None or last["event"] != "labeled" or last["actor"]["login"] != TIER_BOT:
+        raise Rejected(f"risk:{tier} must be set by the review-tier workflow")
+    # The workflow edits the first marked comment, so that one holds the current tier.
+    comment = next((c for c in paginated(github, f"{issue}/comments")
+                    if c["user"]["login"] == TIER_BOT and TIER_MARKER in (c["body"] or "")), None)
+    if comment is None or f"*Tiered at `{pr['head']['sha'][:10]}`.*" not in comment["body"]:
+        raise Rejected("Review tier was not computed for the PR head; add the review-tier label again")
+    return tier
+
+
 def pr_snapshot(pr):
     """Fields whose mutation invalidates an eligibility decision."""
     return (
@@ -94,8 +135,24 @@ def pr_snapshot(pr):
     )
 
 
-def validate(github, jira, repository, pr_number, requester, default_branch):
-    """Fail closed; a trigger cannot assert ticket eligibility or a head SHA."""
+def jira_ticket(jira, title):
+    ticket = ticket_from_title(title)
+    issue = jira.request(f"/rest/api/3/issue/{ticket}?fields=labels")
+    if issue["key"] != ticket:
+        raise Rejected("Jira resolved the title to a different ticket")
+    labels = issue["fields"]["labels"]
+    if not isinstance(labels, list) or LABEL not in labels:
+        raise Rejected(f"Jira ticket does not carry {LABEL}")
+    return ticket
+
+
+def validate(github, jira, repository, pr_number, requester, default_branch,
+             allowed_tiers=frozenset()):
+    """Fail closed; a trigger cannot assert ticket eligibility, a tier or a head SHA.
+
+    A PR is eligible through its Jira ticket or, when `allowed_tiers` is not empty,
+    through a review tier in it.
+    """
     decision = dict(repository=repository, pr_number=pr_number, requester=requester)
     try:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
@@ -117,20 +174,23 @@ def validate(github, jira, repository, pr_number, requester, default_branch):
         )
         if permission["permission"] not in {"write", "maintain", "admin"}:
             raise Rejected("Requester must have repository write access")
-        ticket = ticket_from_title(pr["title"])
-        decision.update(ticket=ticket, head_sha=pr["head"]["sha"],
-                        base_ref=pr["base"]["ref"], title=pr["title"])
+        decision.update(head_sha=pr["head"]["sha"], base_ref=pr["base"]["ref"], title=pr["title"])
         if not re.fullmatch(r"[0-9a-f]{40}", decision["head_sha"]):
             raise Rejected("Invalid PR head SHA")
-        issue = jira.request(f"/rest/api/3/issue/{ticket}?fields=labels")
-        if issue["key"] != ticket:
-            raise Rejected("Jira resolved the title to a different ticket")
-        labels = issue["fields"]["labels"]
-        if not isinstance(labels, list) or LABEL not in labels:
-            raise Rejected(f"Jira ticket does not carry {LABEL}")
+        try:
+            decision.update(ticket=jira_ticket(jira, pr["title"]))
+            reason = f"Jira ticket carries {LABEL}"
+        except Rejected as jira_error:
+            if not allowed_tiers:
+                raise
+            try:
+                decision.update(tier=review_tier(github, repository, pr, allowed_tiers))
+            except Rejected as tier_error:
+                raise Rejected(f"{jira_error}; {tier_error}") from None
+            reason = f"Review tier {decision['tier']} set for the PR head"
         if pr_snapshot(github.request(f"{path}/pulls/{pr_number}")) != pr_snapshot(pr):
             raise Rejected("PR changed during validation; request approval again")
-        return Decision(True, f"Jira ticket carries {LABEL}", **decision)
+        return Decision(True, reason, **decision)
     except Rejected as error:
         return Decision(False, str(error), **decision)
     except (KeyError, TypeError, ValueError):
@@ -139,13 +199,12 @@ def validate(github, jira, repository, pr_number, requester, default_branch):
 
 def reviews_for_pr(github, path):
     """Iterate every review, including entries outside the first API page."""
-    page = 1
-    while True:
-        reviews = github.request(f"{path}/reviews?per_page=100&page={page}")
-        yield from reviews
-        if len(reviews) < 100:
-            return
-        page += 1
+    return paginated(github, f"{path}/reviews")
+
+
+def authority(decision):
+    """The approval body's line naming what made the PR eligible."""
+    return f"Ticket: {decision.ticket}\n" if decision.ticket else f"Review tier: {decision.tier}\n"
 
 
 def reconcile_submission(github, path, bot_login, head_sha, submission_marker):
@@ -168,7 +227,7 @@ def reconcile_submission(github, path, bot_login, head_sha, submission_marker):
     raise Rejected("Approval submission failed; matching review reconciled; request approval again")
 
 
-def approve(github, jira, decision, bot_login, run_url, default_branch):
+def approve(github, jira, decision, bot_login, run_url, default_branch, allowed_tiers=frozenset()):
     """Revalidate authority and approve only the recorded revision."""
     if not decision.eligible:
         raise Rejected(decision.reason)
@@ -183,7 +242,8 @@ def approve(github, jira, decision, bot_login, run_url, default_branch):
             if latest is None or review["id"] > latest["id"]:
                 latest = review
     # Pagination may take time; refresh external authority after it completes.
-    fresh = validate(github, jira, decision.repository, decision.pr_number, decision.requester, default_branch)
+    fresh = validate(github, jira, decision.repository, decision.pr_number, decision.requester,
+                     default_branch, allowed_tiers)
     if not fresh.eligible:
         raise Rejected(fresh.reason)
     if fresh != decision:
@@ -193,8 +253,8 @@ def approve(github, jira, decision, bot_login, run_url, default_branch):
     if (latest and latest["state"] == "APPROVED"
             and latest["commit_id"] == decision.head_sha
             and MARKER in (latest["body"] or "")
-            and f"Ticket: {decision.ticket}\n" in latest["body"]):
-        return "Already approved for this ticket and head"
+            and authority(decision) in latest["body"]):
+        return "Already approved for this authority and head"
 
     pr = github.request(path)
     expected = (decision.head_sha, decision.base_ref, decision.repository,
@@ -204,13 +264,18 @@ def approve(github, jira, decision, bot_login, run_url, default_branch):
     if snapshot != expected:
         raise Rejected("PR changed before approval; request approval again")
     submission_marker = f"<!-- fast-track-submission:{uuid.uuid4()} -->"
+    if decision.ticket:
+        policy = f"Policy approval: Jira `{LABEL}` (not a code review)."
+        link = f"{JIRA_URL}/browse/{decision.ticket}\n"
+    else:
+        policy = f"Policy approval: review tier `risk:{decision.tier}` (not a code review)."
+        link = ""
     payload = {
         "event": "APPROVE",
         "commit_id": decision.head_sha,
         "body": (
-            f"{MARKER}\n{submission_marker}\nPolicy approval: Jira `{LABEL}` (not a code review).\n\n"
-            f"Ticket: {decision.ticket}\n"
-            f"{JIRA_URL}/browse/{decision.ticket}\n\n"
+            f"{MARKER}\n{submission_marker}\n{policy}\n\n"
+            f"{authority(decision)}{link}\n"
             f"Requested by: @{decision.requester}\n"
             f"Head: `{decision.head_sha}`\n"
             f"Workflow: {run_url}\n\n"
@@ -247,13 +312,18 @@ def main():
     ).decode()
     jira = API(JIRA_URL, f"Basic {credentials}")
     try:
+        # Off unless the caller opts in, for repositories without the review-tier workflow.
+        allowed_tiers = frozenset(t for t in os.environ.get("ALLOWED_TIERS", "").split(",") if t)
+        if not allowed_tiers <= {"T0", "T1", "T2", "T3"}:
+            raise Rejected("ALLOWED_TIERS must be a comma-separated list of T0 to T3")
         if args.phase == "validate":
             # The workflow concurrency key uses this spelling, before int conversion.
             pr_number = os.environ["PR_NUMBER"]
             if not re.fullmatch(r"[1-9][0-9]*", pr_number):
                 raise Rejected("PR number must be positive decimal digits without leading zeros")
             decision = validate(github, jira, os.environ["GITHUB_REPOSITORY"],
-                                int(pr_number), os.environ["REQUESTER"], os.environ["DEFAULT_BRANCH"])
+                                int(pr_number), os.environ["REQUESTER"], os.environ["DEFAULT_BRANCH"],
+                                allowed_tiers)
             args.decision.write_text(json.dumps(asdict(decision)), encoding="utf-8")
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 output.write(f"eligible={str(decision.eligible).lower()}\n")
@@ -261,7 +331,7 @@ def main():
         else:
             decision = Decision(**json.loads(args.decision.read_text(encoding="utf-8")))
             message = approve(github, jira, decision, os.environ["APP_BOT_LOGIN"],
-                              os.environ["RUN_URL"], os.environ["DEFAULT_BRANCH"])
+                              os.environ["RUN_URL"], os.environ["DEFAULT_BRANCH"], allowed_tiers)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
             summary.write(f"Fast-track: {message}\n")
         print(message)
