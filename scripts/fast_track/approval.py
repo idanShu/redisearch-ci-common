@@ -24,9 +24,11 @@ LABEL = "ai-fast-track"
 JIRA_URL = "https://redislabs.atlassian.net"
 MARKER = "<!-- redisearch-ai-fast-track-v1 -->"
 # The review-tier workflow labels the PR and edits one marked comment, both with the
-# job token; a label any other actor added, or a tier for an older head, does not count.
+# job token. The comment names the tier and the head it was computed for, so a label
+# a person set, or a tier for an older head, does not count.
 TIER_BOT = "github-actions[bot]"
 TIER_MARKER = "<!-- review-tier -->"
+TIER_HEADER = re.compile(r"\*\*Review tier: `risk:(T[0-3])`\*\*(?: \+ `experimental`)?")
 TIER_LABEL = re.compile(r"risk:(T[0-3])")
 
 
@@ -104,26 +106,27 @@ def paginated(github, path):
 
 
 def review_tier(github, repository, pr, allowed_tiers):
-    """The PR's tier label, if the review-tier workflow set it for the current head."""
+    """The PR's tier label, if the review-tier workflow set that tier for the current head."""
     tiers = [m[1] for label in pr["labels"] if (m := TIER_LABEL.fullmatch(label["name"]))]
     if len(tiers) != 1:
         raise Rejected("PR must carry exactly one risk: label")
     tier = tiers[0]
     if tier not in allowed_tiers:
         raise Rejected(f"Review tier {tier} is not eligible")
-    issue = f"/repos/{repository}/issues/{pr['number']}"
-    last = None
-    for event in paginated(github, f"{issue}/events"):
-        if (event["event"] in {"labeled", "unlabeled"}
-                and event["label"]["name"] == f"risk:{tier}"):
-            last = event
-    if last is None or last["event"] != "labeled" or last["actor"]["login"] != TIER_BOT:
-        raise Rejected(f"risk:{tier} must be set by the review-tier workflow")
     # The workflow edits the first marked comment, so that one holds the current tier.
+    issue = f"/repos/{repository}/issues/{pr['number']}"
     comment = next((c for c in paginated(github, f"{issue}/comments")
                     if c["user"]["login"] == TIER_BOT and TIER_MARKER in (c["body"] or "")), None)
-    if comment is None or f"*Tiered at `{pr['head']['sha'][:10]}`.*" not in comment["body"]:
+    if comment is None:
+        raise Rejected("PR has no review-tier comment; add the review-tier label")
+    # Only the first and last lines are the workflow's own: the text between them includes
+    # an AI summary of the PR, which may quote anything the PR contains.
+    lines = comment["body"].strip().splitlines()
+    header = TIER_HEADER.fullmatch(lines[1]) if len(lines) > 2 and lines[0] == TIER_MARKER else None
+    if header is None or lines[-1] != f"*Tiered at `{pr['head']['sha'][:10]}`.*":
         raise Rejected("Review tier was not computed for the PR head; add the review-tier label again")
+    if header[1] != tier:
+        raise Rejected(f"risk:{tier} differs from the review-tier workflow's {header[1]}")
     return tier
 
 

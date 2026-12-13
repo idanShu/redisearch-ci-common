@@ -43,11 +43,16 @@ ticket, or whose ticket lacks the label, is then eligible when its review tier i
 those, as the repository's review-tier workflow assigned it:
 
 - the PR carries exactly one `risk:T0`..`risk:T3` label, and it is an allowed tier;
-- the latest add or removal of that label is an add by `github-actions[bot]`, the
-  identity the review-tier workflow labels with, so a label a person added does not count;
 - the first `<!-- review-tier -->` comment by `github-actions[bot]`, the one the workflow
-  edits on each run, says the tier was computed for the PR's current head
-  (``*Tiered at `<first 10 hex digits>`.*``). A tier for an older head does not count.
+  edits on each run, names that same tier on its header line
+  (``**Review tier: `risk:T0`**``) and ends with the PR's current head
+  (``*Tiered at `<first 10 hex digits>`.*``).
+
+The label may have been set by hand: the workflow does not re-add a label the PR already
+has, so its comment, not the label's history, shows what it decided. A label that differs
+from the comment, or a tier for an older head, does not count. Only the comment's header
+and last lines are read, because the text between them includes an AI summary of the PR
+that may quote anything the PR contains.
 
 The default is empty, so a repository without the review-tier workflow keeps Jira as
 the only route. The approval names the tier instead of a ticket.
